@@ -59,6 +59,7 @@ python dashboard.py --headless           # Headless monitoring mode
 - `soak_test.py` — standalone persistent-connection test (stop the service first)
 - ntfy push: `send_ntfy()` in server.py retries dropped connections, timeouts, 429 and 5xx (2/5/15/30s); other 4xx are logged and dropped. Alarm alerts and every mode confirmation carry Disarm / Away / Silent night action buttons when `ntfy.action_base_url` is set in config.json
 - Remote control: action buttons POST from the phone straight to the Pi's Flask API over Tailscale. The API has no auth — the tailnet is the auth layer, so never port-forward 5000. If buttons stop working, check `tailscale status` on the Pi first (it was found logged out once; key expiry should be disabled for it in the admin console)
+- ntfy.sh free tier (since 2026-11-27) caps Firebase pushes: 10/hour per topic after a burst of 10, 5 burst then 1/min per sender. Over-limit messages still return 200 and show in-app but push nothing — iPhone (always Firebase) goes silent; Android with Instant delivery is unaffected. If phones stop alerting, count recent topic messages before debugging code, and never burst-test against the live topic
 - `/api/away` silences a triggered hub before re-arming (a triggered hub ignores volume writes), so Away doubles as "silence and stay armed"
 
 ## Raspberry Pi Deployment
