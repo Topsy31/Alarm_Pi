@@ -106,12 +106,16 @@ _ntfy_server = "https://ntfy.sh"
 _ntfy_topic = ""
 _ntfy_priority_alert = 5   # urgent
 _ntfy_priority_status = 2  # low
+NTFY_RETRY_DELAYS = (2, 5, 15, 30)  # seconds between attempts (~52s total)
+# Base URL the phone uses to reach this server when an action button is
+# tapped (e.g. the Pi's Tailscale address). Empty = no action buttons.
+_ntfy_action_base_url = ""
 
 
 def _load_ntfy_config():
     """Load ntfy settings from config.json."""
     global _ntfy_enabled, _ntfy_server, _ntfy_topic
-    global _ntfy_priority_alert, _ntfy_priority_status
+    global _ntfy_priority_alert, _ntfy_priority_status, _ntfy_action_base_url
     config = load_config()
     nc = config.get("ntfy", {})
     _ntfy_enabled = nc.get("enabled", False)
@@ -119,6 +123,7 @@ def _load_ntfy_config():
     _ntfy_topic = nc.get("topic", "")
     _ntfy_priority_alert = nc.get("priority_alert", 5)
     _ntfy_priority_status = nc.get("priority_status", 2)
+    _ntfy_action_base_url = nc.get("action_base_url", "").rstrip("/")
     if _ntfy_enabled and _ntfy_topic:
         logger.info(f"ntfy enabled: {_ntfy_server}/{_ntfy_topic[:8]}...")
     elif _ntfy_enabled:
@@ -126,30 +131,69 @@ def _load_ntfy_config():
         _ntfy_enabled = False
 
 
+def _ntfy_alarm_actions() -> str:
+    """
+    ntfy Actions header for alarm alerts and mode confirmations: buttons that
+    POST straight from the phone to this server. Only reachable over Tailscale — never port-forward.
+    """
+    if not _ntfy_action_base_url:
+        return ""
+    base = _ntfy_action_base_url
+    return (
+        f"http, Disarm, {base}/api/disarm, method=POST, clear=true; "
+        f"http, Away, {base}/api/away, method=POST, clear=true; "
+        f"http, Silent night, {base}/api/silent_night, method=POST, clear=true"
+    )
+
+
 def send_ntfy(message: str, title: str = "AGSHome",
-              priority: int | None = None, tags: str = ""):
+              priority: int | None = None, tags: str = "",
+              actions: str = ""):
     """Send a push notification via ntfy. Non-blocking."""
     if not _ntfy_enabled or not _ntfy_topic:
         return
     if priority is None:
         priority = _ntfy_priority_status
 
+    headers = {
+        "Title": title,
+        "Priority": str(priority),
+    }
+    if tags:
+        headers["Tags"] = tags
+    if actions:
+        headers["Actions"] = actions
+
     def _send():
-        try:
-            headers = {
-                "Title": title,
-                "Priority": str(priority),
-            }
-            if tags:
-                headers["Tags"] = tags
-            http_requests.post(
-                f"{_ntfy_server}/{_ntfy_topic}",
-                data=message.encode("utf-8"),
-                headers=headers,
-                timeout=10,
-            )
-        except Exception as e:
-            logger.warning(f"ntfy send failed: {e}")
+        # Retry dropped connections, timeouts, 429 and 5xx. A request that reached
+        # ntfy but lost its response may arrive twice — better than not at all.
+        attempts = len(NTFY_RETRY_DELAYS) + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = http_requests.post(
+                    f"{_ntfy_server}/{_ntfy_topic}",
+                    data=message.encode("utf-8"),
+                    headers=headers,
+                    timeout=10,
+                )
+                if resp.ok:
+                    if attempt > 1:
+                        logger.info(f"ntfy sent on attempt {attempt}: {title}")
+                    return
+                if resp.status_code != 429 and resp.status_code < 500:
+                    logger.error(f"ntfy rejected ({resp.status_code}): {resp.text[:200]}")
+                    return
+                error = f"HTTP {resp.status_code}"
+            except Exception as e:
+                error = str(e)
+            if attempt == attempts:
+                logger.error(f"ntfy send failed after {attempts} attempts, dropped: "
+                             f"{title} — {message} ({error})")
+                return
+            delay = NTFY_RETRY_DELAYS[attempt - 1]
+            logger.warning(f"ntfy send failed (attempt {attempt}/{attempts}), "
+                           f"retrying in {delay}s: {error}")
+            time.sleep(delay)
 
     threading.Thread(target=_send, daemon=True).start()
 
@@ -330,7 +374,8 @@ def _handle_trigger(current_mode: str, sensor_name: str = ""):
 
     ntfy_body = f"{display_name} ({current_mode})"
     send_ntfy(ntfy_body, title="Alarm Triggered",
-              priority=_ntfy_priority_alert, tags="rotating_light,warning")
+              priority=_ntfy_priority_alert, tags="rotating_light,warning",
+              actions=_ntfy_alarm_actions())
 
     # Disarmed: nothing more to do
     if current_mode == "disarmed":
@@ -372,7 +417,7 @@ def _reflect_remote_action(hub_mode_val: str):
             state.hub.stop_monitor()
         with state.lock:
             state.mode = "disarmed"
-        send_ntfy("Disarmed via remote", tags="unlock")
+        send_ntfy("Disarmed via remote", tags="unlock", actions=_ntfy_alarm_actions())
         logger.info("Remote: disarmed")
 
     elif hub_mode_val == AlarmMode.AWAY.value:
@@ -637,7 +682,7 @@ def api_disarm():
             state.hub._set_dps(DPS_VOLUME, VolumeLevel.MUTE.value)
     with state.lock:
         state.mode = "disarmed"
-    send_ntfy("Alarm disarmed", tags="unlock")
+    send_ntfy("Alarm disarmed", tags="unlock", actions=_ntfy_alarm_actions())
     return jsonify({"ok": True, "mode": "disarmed"})
 
 
@@ -646,13 +691,17 @@ def api_away():
     if not state.hub_connected:
         return jsonify({"error": "Hub not connected"}), 503
     _stop_siren_if_running()
-    # Set volume HIGH now — before any trigger fires
     if state.hub:
+        # Re-arming during an alarm (e.g. ntfy "Away" button): a triggered hub
+        # ignores volume writes, so silence it first or the siren keeps going.
+        if state.hub.status().get(DPS_ALARM_TRIGGERED):
+            state.hub.silence_siren()
+        # Set volume HIGH now — before any trigger fires
         state.hub._set_dps(DPS_VOLUME, VolumeLevel.HIGH.value)
         state.hub.start_monitor(mode="away")
     with state.lock:
         state.mode = "away"
-    send_ntfy("Alarm set to AWAY", tags="lock")
+    send_ntfy("Alarm set to AWAY", tags="lock", actions=_ntfy_alarm_actions())
     return jsonify({"ok": True, "mode": "away"})
 
 
@@ -667,7 +716,7 @@ def api_night():
         state.hub.start_monitor(mode="night")
     with state.lock:
         state.mode = "night"
-    send_ntfy("Night monitor active", tags="moon")
+    send_ntfy("Night monitor active", tags="moon", actions=_ntfy_alarm_actions())
     return jsonify({"ok": True, "mode": "night"})
 
 
@@ -682,7 +731,7 @@ def api_silent_night():
         state.hub.start_monitor(mode="silent_night")
     with state.lock:
         state.mode = "silent_night"
-    send_ntfy("Silent night active", tags="zzz")
+    send_ntfy("Silent night active", tags="zzz", actions=_ntfy_alarm_actions())
     return jsonify({"ok": True, "mode": "silent_night"})
 
 
@@ -707,7 +756,7 @@ def api_suspend():
         state.hub._monitor_mode = "dog_door"
 
     logger.info("Dog door: active (volume muted, ntfy-only mode)")
-    send_ntfy("Dog door — alarm muted", tags="dog")
+    send_ntfy("Dog door — alarm muted", tags="dog", actions=_ntfy_alarm_actions())
     return jsonify({"ok": True, "mode": "dog_door"})
 
 
@@ -728,7 +777,7 @@ def api_suspend_cancel():
         state.hub._monitor_mode = "night"
 
     logger.info("Dog door cancelled — Night restored (volume HIGH)")
-    send_ntfy("Dog door cancelled — Night restored", tags="lock")
+    send_ntfy("Dog door cancelled — Night restored", tags="lock", actions=_ntfy_alarm_actions())
     return jsonify({"ok": True, "mode": "night"})
 
 
@@ -801,6 +850,7 @@ def api_test_alert():
         title="Sensor Triggered",
         priority=_ntfy_priority_alert,
         tags="rotating_light,warning",
+        actions=_ntfy_alarm_actions(),
     )
     return jsonify({"ok": True, "alert_seq": state.alert_seq})
 

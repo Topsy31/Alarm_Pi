@@ -26,7 +26,8 @@
         "server": "https://ntfy.sh",
         "topic": "YOUR_SECRET_TOPIC_HERE",
         "priority_alert": 5,
-        "priority_status": 2
+        "priority_status": 2,
+        "action_base_url": "http://YOUR_PI_TAILSCALE_IP:5000"
     },
     "monitoring": {
         "poll_interval_seconds": 5,

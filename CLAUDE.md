@@ -57,12 +57,15 @@ python dashboard.py --headless           # Headless monitoring mode
 - Hub connection: `AGSHomeHub` runs one worker thread that owns the only socket — one persistent session, heartbeat every 10s, push events queued for the monitor loop, status/writes run on the same session, reconnect with backoff forever. Never open a second `tinytuya.Device` to the hub; many short-lived connections wedge its local server (it then resets every TCP connection until power-cycled)
 - Err 914 means any failed handshake or timeout, not "key rotated" — DPS writes do not change the key; only re-pairing the hub in the app does. Check with a raw TCP probe before chasing keys
 - `soak_test.py` — standalone persistent-connection test (stop the service first)
+- ntfy push: `send_ntfy()` in server.py retries dropped connections, timeouts, 429 and 5xx (2/5/15/30s); other 4xx are logged and dropped. Alarm alerts and every mode confirmation carry Disarm / Away / Silent night action buttons when `ntfy.action_base_url` is set in config.json
+- Remote control: action buttons POST from the phone straight to the Pi's Flask API over Tailscale. The API has no auth — the tailnet is the auth layer, so never port-forward 5000. If buttons stop working, check `tailscale status` on the Pi first (it was found logged out once; key expiry should be disabled for it in the admin console)
+- `/api/away` silences a triggered hub before re-arming (a triggered hub ignores volume writes), so Away doubles as "silence and stay armed"
 
 ## Raspberry Pi Deployment
 
 The production service runs on a Raspberry Pi on the local network.
 
-- **Hostname:** `agshome` (192.168.0.56)
+- **Hostname:** `agshome` (192.168.0.56, Tailscale 100.78.82.37)
 - **User:** `pi`
 - **Install path:** `/home/pi/agshome/`
 - **Service name:** `agshome` (systemd)
