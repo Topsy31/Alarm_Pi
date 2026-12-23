@@ -54,6 +54,9 @@ python dashboard.py --headless           # Headless monitoring mode
 - Mobile control via Flask server + system tray icon (pystray)
 - `agshome/` package provides hub control (hub.py) and DPS mapping (dps_map.py)
 - Monitor mode: two re-arm strategies — silent (direct DPS writes, no beeps) and normal (disarm/re-arm cycle, hub beeps)
+- Hub connection: `AGSHomeHub` runs one worker thread that owns the only socket — one persistent session, heartbeat every 10s, push events queued for the monitor loop, status/writes run on the same session, reconnect with backoff forever. Never open a second `tinytuya.Device` to the hub; many short-lived connections wedge its local server (it then resets every TCP connection until power-cycled)
+- Err 914 means any failed handshake or timeout, not "key rotated" — DPS writes do not change the key; only re-pairing the hub in the app does. Check with a raw TCP probe before chasing keys
+- `soak_test.py` — standalone persistent-connection test (stop the service first)
 
 ## Raspberry Pi Deployment
 

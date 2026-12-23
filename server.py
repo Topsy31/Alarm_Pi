@@ -7,10 +7,12 @@ for controlling the AGSHome alarm hub from a phone browser.
 Architecture (Pi-owned state machine):
     The hub stays in HOME + MUTE permanently. The Pi owns all alarm logic.
     DPS 101 (mode) is written only by silence_siren() to stop an active
-    triggered siren (DISARMED→HOME cycle). Every DPS write rotates the Tuya
-    session key — silence_siren() reconnects immediately afterwards.
-    The poll loop uses a dedicated TinyTuya device (separate socket from the
-    async receive loop) recreated fresh on each poll to avoid stale key issues.
+    triggered siren (DISARMED→HOME cycle).
+
+    AGSHomeHub owns the only connection to the hub (one persistent session,
+    heartbeats, automatic reconnect — see agshome/hub.py). This module never
+    opens its own socket: the monitor loop drains push events the hub worker
+    has queued, and the poll loop's status() runs on that same session.
 
 Usage:
     python server.py                 # Run standalone (for testing)
@@ -61,6 +63,7 @@ DEVICES_FILE = "devices.json"
 app = Flask(__name__)
 
 SIREN_DURATION = 30  # seconds the siren runs in Night mode before auto-silence
+TRIGGER_DEDUPE = 10.0  # one door opening arrives as sensor push + DPS 103 push + poll — alert once
 
 
 # ============================================================
@@ -84,11 +87,11 @@ class AppState:
         self._monitor_running = False
         self._monitor_thread: Optional[threading.Thread] = None
         self._poll_thread: Optional[threading.Thread] = None
-        self._reconnect_in_progress: bool = False
         self.hub_connect_time: Optional[datetime] = None
         # Pi-owned siren state
         self._siren_running: bool = False
         self._abort_siren: bool = False
+        self._last_trigger_at: float = 0.0
 
 
 state = AppState()
@@ -302,6 +305,16 @@ def _handle_trigger(current_mode: str, sensor_name: str = ""):
     if not state.hub:
         return
 
+    # One physical event reaches us up to three ways within a second or two
+    with state.lock:
+        now = time.time()
+        if now - state._last_trigger_at < TRIGGER_DEDUPE:
+            if sensor_name:
+                state.last_sensor_name = sensor_name
+            logger.debug("Trigger within dedupe window — ignored")
+            return
+        state._last_trigger_at = now
+
     # Guard: siren already running — do not stack another thread
     if state._siren_running:
         logger.debug("Trigger detected but siren already running — ignoring duplicate")
@@ -324,9 +337,9 @@ def _handle_trigger(current_mode: str, sensor_name: str = ""):
         logger.info("disarmed trigger: ntfy sent, no siren")
         return
 
-    # Silent modes: ntfy only — do not write any DPS.
-    # DPS 104 writes rotate the session key (same as DPS 101), causing 914 errors.
-    # The hub LED clears itself after ~1 min via its own timer — acceptable for silent mode.
+    # Silent modes: ntfy only — no DPS writes.
+    # The hub stays latched (DPS 103=True) until disarm; that is fine because
+    # every further door opening still arrives as its own DPS 116 sensor push.
     if current_mode in ("silent_night", "dog_door"):
         logger.info(f"{current_mode} trigger: ntfy sent")
         return
@@ -364,8 +377,8 @@ def _reflect_remote_action(hub_mode_val: str):
 
     elif hub_mode_val == AlarmMode.AWAY.value:
         # Hub should never be in AWAY in Pi-owned model — restore HOME+MUTE
-        logger.warning("Remote: hub in AWAY — restoring HOME+MUTE")
-        state.hub.ensure_home_muted()
+        logger.warning("Remote: hub in AWAY — restoring HOME")
+        _restore_hub_state()
 
     elif hub_mode_val == AlarmMode.HOME.value:
         # Expected state — nothing to do
@@ -374,18 +387,15 @@ def _reflect_remote_action(hub_mode_val: str):
 
 def _monitor_loop():
     """
-    Background thread: receives async hub push events every 0.3s.
+    Background thread: handles push events every 0.3s.
 
-    Uses receive() only — no status() calls on this socket. status() sends a
-    new request on the same socket that receive() is listening on, which
-    corrupts the session. Polling uses a separate dedicated connection.
-
-    Only processes events when monitor_active — skips receive() entirely when
-    disarmed to avoid unnecessary socket traffic.
+    monitor_check_async() only drains events the hub worker has already
+    received on its persistent session — it never touches the socket.
+    Events are only acted on while a monitor mode is active; start_monitor()
+    discards anything queued while disarmed.
     """
     while state._monitor_running:
-        if (state.hub and state.hub_connected and state.hub._device
-                and state.hub.monitor_active):
+        if state.hub and state.hub.is_connected() and state.hub.monitor_active:
             try:
                 events = state.hub.monitor_check_async()
                 for event in events:
@@ -419,26 +429,22 @@ def _monitor_loop():
 
 def _poll_loop():
     """
-    Background thread: polls hub status to catch triggers and detect
-    remote mode changes.
+    Background thread: periodic status read to catch triggers and detect
+    remote mode changes — a safety net behind push events.
 
-    Poll frequency is adaptive:
-    - silent_night / dog_door: every 10s (async push unreliable in muted modes)
-    - all other modes: every 30s (async push is reliable; poll is a safety net)
+    - silent_night / dog_door: every 10s
+    - all other modes: every 30s
 
-    Uses a dedicated TinyTuya device instance (separate socket from the
-    monitor loop's receive() socket — mixing them corrupts the session).
-    The poll device is recreated fresh on each poll using the current
-    state.hub.local_key, so it is always in sync after any reconnect.
+    status() runs on the hub worker's persistent session, so polling adds no
+    extra connections. Connection failures are handled by the worker.
     """
-    import tinytuya as _tinytuya
     last_poll = 0.0
-    last_poll_triggered = False
+    last_poll_triggered = None   # unknown until first poll — never alert on a pre-existing latch
 
     while state._monitor_running:
         time.sleep(0.5)
 
-        if not (state.hub and state.hub_connected):
+        if not (state.hub and state.hub.is_connected()):
             continue
 
         now = time.time()
@@ -452,40 +458,27 @@ def _poll_loop():
 
         last_poll = now
         try:
-            # Fresh device each poll — always uses the current local_key
-            poll_device = _tinytuya.Device(
-                dev_id=state.hub.device_id,
-                address=state.hub.ip_address,
-                local_key=state.hub.local_key,
-                version=state.hub.version,
-            )
-            poll_device.set_socketTimeout(5)
-            result = poll_device.status()
-
-            if not isinstance(result, dict) or "dps" not in result:
-                if isinstance(result, dict) and result.get("Err") == "914":
-                    logger.warning("Poll: hub returned 914 — triggering reconnect")
-                    with state.lock:
-                        state.hub_connected = False
-                    _trigger_reconnect()
+            dps = state.hub.status()
+            if "error" in dps:
+                logger.debug(f"Poll skipped: {dps['error']}")
                 continue
 
-            dps = result["dps"]
-
-            # Restore HOME+MUTE if hub drifted (e.g. power cycle)
+            # Restore HOME (+ the volume for the Pi's mode) if hub drifted, e.g. power cycle
             polled_mode = dps.get(DPS_ALARM_MODE)
             if polled_mode is not None and polled_mode != AlarmMode.HOME.value:
                 logger.warning(f"Poll: hub DPS 101 = {polled_mode!r} (expected HOME) — restoring")
                 _reflect_remote_action(polled_mode)
                 if polled_mode != AlarmMode.DISARMED.value:
-                    state.hub.ensure_home_muted()
+                    _restore_hub_state()
 
-            # Trigger detection via DPS 103
+            # Safety net for a missed push: DPS 103 rising edge only (False→True).
+            # The hub latches 103=True until disarm, so a level check would
+            # re-alert forever. Repeat openings arrive as DPS 116 sensor pushes.
             triggered = bool(dps.get(DPS_ALARM_TRIGGERED, False))
-            if triggered and not last_poll_triggered:
+            if triggered and last_poll_triggered is False:
                 raw_name = dps.get(DPS_SENSOR_EVENT)
                 sensor_name = decode_utf16_base64(raw_name) if raw_name else None
-                logger.info(f"Trigger poll: DPS 103=True, sensor={sensor_name!r} (mode: {current_mode})")
+                logger.info(f"Trigger poll: DPS 103 rose, sensor={sensor_name!r} (mode: {current_mode})")
                 if state.hub.monitor_active:
                     _handle_trigger(current_mode, sensor_name)
             last_poll_triggered = triggered
@@ -517,74 +510,50 @@ def stop_monitor_thread():
 # Hub Connection + Watchdog
 # ============================================================
 
-def connect_hub_with_retry(max_minutes: int = 5) -> bool:
-    """Try to connect hub, retrying every 30s for up to max_minutes."""
-    deadline = time.time() + (max_minutes * 60)
-    attempt = 0
-    while time.time() < deadline:
-        attempt += 1
-        logger.info(f"Hub connect attempt {attempt}...")
-        if state.hub and state.hub.connect():
+def _restore_hub_state():
+    """
+    Bring the hub back in line with the Pi's mode after (re)connecting:
+    HOME always; volume HIGH when armed with a siren, otherwise MUTE.
+    """
+    hub = state.hub
+    if not hub:
+        return
+    hub.ensure_home_muted()
+    with state.lock:
+        mode = state.mode
+    if mode in ("night", "away"):
+        hub._set_dps(DPS_VOLUME, VolumeLevel.HIGH.value)
+    status = hub.status()
+    if "error" not in status:
+        with state.lock:
+            state.night_light = bool(status.get(DPS_SIREN, False))
+
+
+def _on_hub_connection(event: str, detail: str):
+    """Connection listener — runs on its own thread (see AGSHomeHub)."""
+    if event == "connected":
+        with state.lock:
             state.hub_connected = True
             state.hub_connect_time = datetime.now()
-            # Set hub to HOME+MUTE — the one-time setup write
-            state.hub.ensure_home_muted()
-            status = state.hub.status()
-            if "error" not in status:
-                with state.lock:
-                    state.night_light = status.get(DPS_SIREN, False)
-            return True
-        remaining = int((deadline - time.time()) / 60)
-        logger.warning(f"Hub connect failed — retrying in 30s ({remaining}min remaining)...")
-        time.sleep(30)
-    send_ntfy(
-        "Hub unreachable after 5 min — manual power cycle needed",
-        title="AGSHome Alert",
-        priority=4,
-        tags="warning",
-    )
-    return False
-
-
-def _trigger_reconnect():
-    """Fire-and-forget reconnect after mid-session 914 detection."""
-    if state._reconnect_in_progress:
-        return
-    state._reconnect_in_progress = True
-
-    def _do_reconnect():
-        logger.warning("Hub lost mid-session — attempting recovery...")
-        send_ntfy(
-            "Hub connection lost — attempting reconnect",
-            title="AGSHome Alert",
-            priority=3,
-            tags="warning",
-        )
-        if state.hub:
-            state.hub.disconnect()
-        time.sleep(3)
-        success = connect_hub_with_retry(max_minutes=5)
-        if success:
-            logger.info("Mid-session recovery: hub reconnected")
-            send_ntfy("Hub reconnected", priority=1, tags="white_check_mark")
-        state._reconnect_in_progress = False
-
-    threading.Thread(target=_do_reconnect, daemon=True).start()
+        _restore_hub_state()
+        if detail:
+            send_ntfy(f"Hub reconnected ({detail})", priority=3, tags="white_check_mark")
+    elif event == "disconnected":
+        with state.lock:
+            state.hub_connected = False
+        logger.warning(f"Hub connection lost: {detail}")
+    elif event == "outage":
+        logger.error(detail)
+        send_ntfy(detail, title="AGSHome Alert", priority=4, tags="warning")
 
 
 def start_reconnect_thread():
-    """No-op: daily reconnect removed.
-
-    Session key rotation is handled on-demand by silence_siren() (reconnects
-    immediately after every DPS 101 write) and by _set_dps() 914 retry logic.
-    A scheduled reconnect was actively harmful — it tore down working connections
-    and failed to re-establish them when the key had rotated.
-    """
+    """No-op, kept for tray.py: the hub worker reconnects by itself."""
     pass
 
 
 def connect_hub():
-    """Start hub connection in background — Flask starts immediately regardless."""
+    """Start the hub worker — returns immediately; Flask starts regardless."""
     _load_ntfy_config()
     config = load_config()
     hub = create_hub(config)
@@ -593,17 +562,10 @@ def connect_hub():
         return
 
     state.hub = hub
-    def _connect_bg():
-        logger.info(f"Connecting to hub at {hub.ip_address}...")
-        connect_hub_with_retry(max_minutes=5)
-        if state.hub_connected:
-            logger.info(f"Hub connected at {hub.ip_address}")
-            start_monitor_thread()
-            start_reconnect_thread()
-        else:
-            logger.error("Hub connection failed after retries — app still serving")
-
-    threading.Thread(target=_connect_bg, daemon=True).start()
+    hub.add_connection_listener(_on_hub_connection)
+    logger.info(f"Connecting to hub at {hub.ip_address}...")
+    hub.start()
+    start_monitor_thread()
 
 
 def get_local_ip() -> str:
@@ -866,16 +828,18 @@ def api_service_status():
             "monitor_running": state._monitor_running,
             "monitor_mode": state.hub._monitor_mode if state.hub else "",
             "siren_running": state._siren_running,
-            "reconnect_in_progress": state._reconnect_in_progress,
+            "reconnect_in_progress": bool(state.hub) and not state.hub_connected,
+            "hub_last_error": state.hub.last_error if state.hub else "",
+            "hub_reconnect_count": state.hub.reconnect_count if state.hub else 0,
             "ntfy_enabled": _ntfy_enabled,
         })
 
 
 @app.route("/api/service/reconnect", methods=["POST"])
 def api_service_reconnect():
-    if state._reconnect_in_progress:
-        return jsonify({"ok": False, "error": "Reconnect already in progress"})
-    _trigger_reconnect()
+    if not state.hub:
+        return jsonify({"ok": False, "error": "No hub configured"})
+    state.hub.reconnect()
     return jsonify({"ok": True, "message": "Reconnect started"})
 
 

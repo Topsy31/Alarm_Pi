@@ -4,21 +4,36 @@ hub.py — AGSHome alarm hub wrapper using TinyTuya.
 Provides a high-level interface to the AGSHome security hub over the
 local network (Tuya encrypted protocol). No cloud dependency at runtime.
 
-Architecture (Pi-owned state machine):
-    The hub is kept in HOME + MUTE permanently. The Pi owns all alarm logic.
-    Every DPS write rotates the Tuya session key. silence_siren() handles
-    this by reconnecting immediately after the DISARMED→HOME cycle.
+Connection model (single owner):
+    One background worker thread owns the only socket to the hub. It keeps a
+    persistent Tuya session open, sends a heartbeat every HEARTBEAT_INTERVAL,
+    listens for push events in between, and runs every command (status and
+    DPS writes) on that same socket. Nothing else ever opens a connection.
 
-    ensure_home_muted()  — call at startup; writes DPS 101/107 only if needed,
-                           reconnects afterwards if DPS 101 was written
-    silence_siren()      — stop triggered siren via DISARMED→HOME + reconnect
-    siren_on/off()       — direct DPS 104 writes (night light / siren state)
-    set_night_light()    — toggle night light (DPS 104)
+    If the session drops, the worker reconnects with backoff — indefinitely.
+    It never gives up; a long outage is reported via the connection listener
+    so the caller can alert someone.
+
+    Why: the hub's local server wedges (it resets every TCP connection
+    within ~10 ms) when it is hit with many short-lived connections. The old
+    design opened several connections a second; this one opens one.
+
+Error 914:
+    TinyTuya reports *any* failed v3.4 handshake or timeout as Err 914
+    "Check device key or version". It almost never means the key changed —
+    the local key only changes when the hub is re-paired in the app. A raw
+    TCP probe distinguishes the real causes (see _probe()).
+
+Pi-owned state machine:
+    The hub is kept in HOME + MUTE permanently. The Pi owns all alarm logic.
 """
 
 import logging
+import queue
+import socket
 import threading
 import time
+from collections import deque
 from typing import Any, Callable, Optional
 
 import tinytuya
@@ -32,6 +47,32 @@ from .dps_map import (
 
 logger = logging.getLogger(__name__)
 
+TUYA_PORT = 6668
+
+HEARTBEAT_INTERVAL = 10.0   # seconds between keep-alives when idle
+LIVENESS_TIMEOUT = 35.0     # no bytes from hub for this long = session dead
+RECV_TIMEOUT = 1.0          # socket timeout while idle-listening
+COMMAND_TIMEOUT = 5.0       # socket timeout for status/write round trips
+BACKOFF_MIN = 2.0
+BACKOFF_MAX = 60.0
+OUTAGE_ALERT_AFTER = 300.0  # report an outage after this long disconnected
+DISCOVERY_INTERVAL = 600.0  # at most one UDP discovery scan per 10 min
+
+
+class HubError(Exception):
+    """The session failed; the worker will reconnect."""
+
+
+class _Command:
+    """A unit of work run on the worker thread against the live device."""
+
+    def __init__(self, fn: Callable[[tinytuya.Device], Any], name: str):
+        self.fn = fn
+        self.name = name
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: Optional[str] = None
+
 
 class AGSHomeHub:
     """
@@ -39,11 +80,12 @@ class AGSHomeHub:
 
     Usage:
         hub = AGSHomeHub(device_id="...", ip_address="...", local_key="...")
-        if hub.connect():
-            hub.ensure_home_muted()   # one-time setup at startup
-            hub.siren_on()            # fire siren directly
-            hub.siren_off()           # silence siren
-        hub.disconnect()
+        hub.add_connection_listener(lambda event, detail: ...)
+        hub.start()                  # worker connects and stays connected
+        hub.wait_connected(30)
+        hub.ensure_home_muted()
+        hub.siren_on()
+        hub.disconnect()             # stops the worker
     """
 
     def __init__(
@@ -56,10 +98,29 @@ class AGSHomeHub:
         self.device_id = device_id
         self.ip_address = ip_address
         self.local_key = local_key
-        self.version = version
-        self._device: Optional[tinytuya.Device] = None
-        self._device_lock = threading.Lock()  # serialise all socket access
+        self.version = float(version)
+
+        self._device: Optional[tinytuya.Device] = None   # worker-thread only
         self._last_status: dict = {}
+        self._status_lock = threading.Lock()
+
+        self._commands: "queue.Queue[_Command]" = queue.Queue()
+        self._events: deque = deque(maxlen=200)          # push events awaiting the monitor
+        self._events_lock = threading.Lock()
+
+        self._connected = threading.Event()
+        self._stop = threading.Event()
+        self._force_reconnect = threading.Event()
+        self._worker: Optional[threading.Thread] = None
+        self._connection_listeners: list[Callable[[str, str], None]] = []
+
+        # Diagnostics (read by the service page)
+        self.connected_since: Optional[float] = None
+        self.disconnected_since: Optional[float] = time.time()
+        self.last_error: str = ""
+        self.reconnect_count = 0
+        self._outage_reported = False
+        self._last_discovery = 0.0
 
         # Monitor state
         self._monitor_active = False
@@ -67,99 +128,281 @@ class AGSHomeHub:
         self._monitor_listeners: list[Callable] = []
 
     # ------------------------------------------------------------------ #
-    # Connection
+    # Lifecycle
     # ------------------------------------------------------------------ #
 
-    def connect(self) -> bool:
+    def start(self):
+        """Start the connection worker (idempotent). Returns immediately."""
+        if self._worker and self._worker.is_alive():
+            return
+        self._stop.clear()
+        self._worker = threading.Thread(target=self._run, name="hub-worker", daemon=True)
+        self._worker.start()
+
+    def connect(self, timeout: float = 20.0) -> bool:
+        """Start the worker if needed and wait up to timeout for a session."""
+        self.start()
+        return self.wait_connected(timeout)
+
+    def wait_connected(self, timeout: float) -> bool:
+        return self._connected.wait(timeout)
+
+    def disconnect(self):
+        """Stop the worker and close the socket."""
+        self._stop.set()
+        if self._worker and self._worker.is_alive() and threading.current_thread() is not self._worker:
+            self._worker.join(timeout=COMMAND_TIMEOUT + 2)
+        self._worker = None
+        logger.info("Hub disconnected.")
+
+    def reconnect(self):
+        """Drop the current session; the worker opens a fresh one."""
+        self._force_reconnect.set()
+
+    def is_connected(self) -> bool:
+        return self._connected.is_set()
+
+    def add_connection_listener(self, callback: Callable[[str, str], None]):
         """
-        Connect to the hub on the local network.
+        callback(event, detail), called on its own thread.
 
-        Tries the configured IP first. If that fails, runs UDP discovery
-        to find the hub by device ID (handles DHCP address changes).
-
-        Returns True on success.
+        Events: "connected", "disconnected", "outage" (down for
+        OUTAGE_ALERT_AFTER seconds — detail says what the probe found).
         """
-        if self._try_connect(self.ip_address):
-            return True
+        self._connection_listeners.append(callback)
 
-        logger.info("Configured IP failed, scanning network for hub...")
-        discovered_ip, discovered_key = self._discover_device()
-        if discovered_ip:
-            # Apply rotated key if discovery returned one
-            if discovered_key and discovered_key != self.local_key:
-                logger.info("Applying rotated local key from discovery")
-                self.local_key = discovered_key
-            if self._try_connect(discovered_ip):
-                self.ip_address = discovered_ip
-                return True
+    def _emit_connection(self, event: str, detail: str = ""):
+        for cb in self._connection_listeners:
+            threading.Thread(target=self._safe_call, args=(cb, event, detail), daemon=True).start()
 
-        logger.error("Hub connection failed (configured IP and discovery both failed)")
-        return False
-
-    def _try_connect(self, ip: str) -> bool:
-        """Attempt connection to the hub at a specific IP."""
+    @staticmethod
+    def _safe_call(cb, *args):
         try:
-            device = tinytuya.Device(
-                dev_id=self.device_id,
-                address=ip,
-                local_key=self.local_key,
-                version=self.version,
-            )
-            result = device.status()
-
-            if "Error" in result or "Err" in result:
-                logger.warning(f"Connection to {ip} failed: {result}")
-                return False
-
-            self._device = device
-            self._last_status = result.get("dps", {})
-            logger.info(f"Hub connected at {ip} (v{self.version})")
-            logger.info(f"Initial DPS: {self._last_status}")
-            return True
-
+            cb(*args)
         except Exception as e:
-            logger.warning(f"Connection to {ip} failed: {e}")
-            return False
+            logger.error(f"Connection listener error: {e}")
 
-    def _discover_device(self) -> tuple[Optional[str], Optional[str]]:
-        """
-        Scan the local network for the hub by device ID via UDP broadcast.
+    # ------------------------------------------------------------------ #
+    # Worker
+    # ------------------------------------------------------------------ #
 
-        Returns (ip, local_key) if found — local_key may be None if not in scan data.
-        914 errors mean the key has rotated; discovery includes the new key.
-        """
+    def _run(self):
+        backoff = BACKOFF_MIN
+        while not self._stop.is_set():
+            device = self._open_session()
+            if device is None:
+                self._check_outage()
+                self._stop.wait(backoff)
+                backoff = min(backoff * 2, BACKOFF_MAX)
+                continue
+
+            backoff = BACKOFF_MIN
+            was_outage = self._outage_reported
+            self._device = device
+            self.connected_since = time.time()
+            self.disconnected_since = None
+            self._outage_reported = False
+            self.last_error = ""
+            self._connected.set()
+            logger.info(f"Hub connected at {self.ip_address} (v{self.version}, persistent session)")
+            self._emit_connection("connected", "recovered after outage" if was_outage else "")
+
+            reason = "stopped"
+            try:
+                self._session(device)
+            except HubError as e:
+                reason = str(e)
+            except Exception as e:
+                reason = f"unexpected {type(e).__name__}: {e}"
+            finally:
+                self._connected.clear()
+                self._device = None
+                try:
+                    device.close()
+                except Exception:
+                    pass
+                self._fail_pending("hub disconnected")
+
+            if self._stop.is_set():
+                break
+            uptime = time.time() - (self.connected_since or time.time())
+            self.disconnected_since = time.time()
+            self.last_error = reason
+            self.reconnect_count += 1
+            logger.warning(f"Hub session ended after {uptime:.0f}s: {reason} — reconnecting")
+            self._emit_connection("disconnected", reason)
+            self._stop.wait(BACKOFF_MIN)
+
+        self._connected.clear()
+        self._fail_pending("hub stopped")
+
+    def _open_session(self) -> Optional[tinytuya.Device]:
+        """Open one persistent session. Returns the device, or None on failure."""
+        device = tinytuya.Device(
+            dev_id=self.device_id,
+            address=self.ip_address,
+            local_key=self.local_key,
+            version=self.version,
+            persist=True,
+        )
+        device.set_socketTimeout(COMMAND_TIMEOUT)
+        device.set_socketRetryLimit(1)   # we own retries; don't hide failures
+        device.set_socketRetryDelay(1)
+        try:
+            result = device.status()
+        except Exception as e:
+            result = {"Error": str(e)}
+
+        if isinstance(result, dict) and "dps" in result:
+            with self._status_lock:
+                self._last_status.update(result["dps"])
+            logger.info(f"Initial DPS: {result['dps']}")
+            return device
+
+        try:
+            device.close()
+        except Exception:
+            pass
+        probe = self._probe(self.ip_address)
+        self.last_error = f"{result.get('Error') if isinstance(result, dict) else result} — {probe}"
+        logger.warning(f"Hub connect to {self.ip_address} failed: {self.last_error}")
+
+        # Only an unreachable address suggests the IP changed. A reset means
+        # the hub is there but wedged; a handshake failure with a clean TCP
+        # connection is the one case where the key really may be wrong.
+        if probe.startswith("unreachable") and time.time() - self._last_discovery > DISCOVERY_INTERVAL:
+            self._last_discovery = time.time()
+            new_ip = self._discover_ip()
+            if new_ip and new_ip != self.ip_address:
+                logger.info(f"Hub moved: {self.ip_address} → {new_ip}")
+                self.ip_address = new_ip
+        return None
+
+    def _session(self, device: tinytuya.Device):
+        """Run one live session until it fails or we are asked to stop."""
+        last_tx = time.time()
+        last_rx = time.time()
+        while not self._stop.is_set():
+            if self._force_reconnect.is_set():
+                self._force_reconnect.clear()
+                raise HubError("reconnect requested")
+
+            try:
+                cmd = self._commands.get_nowait()
+            except queue.Empty:
+                cmd = None
+
+            if cmd is not None:
+                device.set_socketTimeout(COMMAND_TIMEOUT)
+                try:
+                    result = cmd.fn(device)
+                except Exception as e:
+                    result = {"Error": f"{type(e).__name__}: {e}", "Err": "exception"}
+                device.set_socketTimeout(RECV_TIMEOUT)
+                last_tx = time.time()
+                if isinstance(result, dict) and result.get("Err"):
+                    cmd.error = f"{result.get('Error')} (Err {result.get('Err')})"
+                    cmd.done.set()
+                    raise HubError(f"{cmd.name} failed: {cmd.error}")
+                if isinstance(result, dict) and isinstance(result.get("dps"), dict):
+                    with self._status_lock:
+                        self._last_status.update(result["dps"])
+                last_rx = time.time()
+                cmd.result = result
+                cmd.done.set()
+                continue
+
+            now = time.time()
+            if now - last_tx >= HEARTBEAT_INTERVAL:
+                result = device.heartbeat(nowait=True)
+                if isinstance(result, dict) and result.get("Err"):
+                    raise HubError(f"heartbeat failed: {result.get('Error')}")
+                last_tx = now
+
+            device.set_socketTimeout(RECV_TIMEOUT)
+            msg = device.receive()
+            if device.raw_recv:
+                last_rx = time.time()   # any frame, including heartbeat acks
+            if isinstance(msg, dict) and msg.get("Err"):
+                raise HubError(f"receive failed: {msg.get('Error')} (Err {msg.get('Err')})")
+            if isinstance(msg, dict):
+                self._handle_push(msg)
+
+            if time.time() - last_rx > LIVENESS_TIMEOUT:
+                raise HubError(f"no data from hub for {LIVENESS_TIMEOUT:.0f}s")
+
+    def _fail_pending(self, reason: str):
+        while True:
+            try:
+                cmd = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            cmd.error = reason
+            cmd.done.set()
+
+    def _check_outage(self):
+        if self._outage_reported or self.disconnected_since is None:
+            return
+        if time.time() - self.disconnected_since >= OUTAGE_ALERT_AFTER:
+            self._outage_reported = True
+            mins = int((time.time() - self.disconnected_since) / 60)
+            self._emit_connection("outage", f"Hub unreachable for {mins} min — {self.last_error}")
+
+    # ------------------------------------------------------------------ #
+    # Diagnostics
+    # ------------------------------------------------------------------ #
+
+    @staticmethod
+    def _probe(ip: str) -> str:
+        """Classify the hub's TCP behaviour without a Tuya handshake."""
+        try:
+            s = socket.create_connection((ip, TUYA_PORT), timeout=5)
+        except Exception as e:
+            return f"unreachable ({type(e).__name__})"
+        s.settimeout(1.5)
+        try:
+            data = s.recv(64)
+            if not data:
+                return "hub closes connections immediately (wedged — power-cycle the hub)"
+            return "hub sent unexpected data"
+        except socket.timeout:
+            return "TCP accepted normally (check local key / protocol version)"
+        except Exception:
+            return "hub resets connections immediately (wedged — power-cycle the hub)"
+        finally:
+            s.close()
+
+    def _discover_ip(self) -> Optional[str]:
+        """UDP broadcast scan for the hub's current IP (handles DHCP changes)."""
         try:
             logger.info("Running TinyTuya UDP discovery...")
             devices = tinytuya.deviceScan(verbose=False, maxretry=15)
             for ip, info in devices.items():
                 if info.get("gwId") == self.device_id:
-                    new_key = info.get("key")
-                    logger.info(f"Found hub: {ip} (version {info.get('version', '?')})"
-                                + (f", key rotated" if new_key and new_key != self.local_key else ""))
-                    return ip, new_key
+                    logger.info(f"Found hub: {ip} (version {info.get('version', '?')})")
+                    return ip
             logger.warning(f"Device {self.device_id} not found on network")
-            return None, None
         except Exception as e:
             logger.error(f"Discovery failed: {e}")
-            return None, None
-
-    def disconnect(self):
-        """Close the connection to the hub."""
-        if self._device:
-            try:
-                self._device.close()
-            except Exception:
-                pass
-            self._device = None
-            logger.info("Hub disconnected.")
-
-    def is_connected(self) -> bool:
-        """Check if we have an active device handle."""
-        return self._device is not None
+        return None
 
     # ------------------------------------------------------------------ #
-    # Status
+    # Commands (run on the worker's socket)
     # ------------------------------------------------------------------ #
+
+    def _call(self, fn: Callable[[tinytuya.Device], Any], name: str,
+              wait_for_connection: float = 0.0) -> _Command:
+        cmd = _Command(fn, name)
+        if threading.current_thread() is self._worker:
+            cmd.error = "called from hub worker thread"
+            return cmd
+        if not self._connected.is_set() and not self._connected.wait(wait_for_connection):
+            cmd.error = "Not connected"
+            return cmd
+        self._commands.put(cmd)
+        if not cmd.done.wait(COMMAND_TIMEOUT * 3):
+            cmd.error = "timed out waiting for hub worker"
+        return cmd
 
     def status(self) -> dict:
         """
@@ -167,16 +410,11 @@ class AGSHomeHub:
 
         Returns a flat {dps_index: value} dict, or {"error": message} on failure.
         """
-        if not self._device:
-            return {"error": "Not connected"}
-        try:
-            with self._device_lock:
-                result = self._device.status()
-            if "Error" in result or "Err" in result:
-                return {"error": str(result)}
-            return result.get("dps", {})
-        except Exception as e:
-            return {"error": str(e)}
+        cmd = self._call(lambda d: d.status(), "status")
+        if cmd.error:
+            return {"error": cmd.error}
+        with self._status_lock:
+            return dict(self._last_status)
 
     def status_pretty(self) -> list[str]:
         """Return human-readable status lines."""
@@ -185,79 +423,43 @@ class AGSHomeHub:
             return [f"Error: {dps['error']}"]
         return [describe_dps(idx, val) for idx, val in sorted(dps.items())]
 
-    # ------------------------------------------------------------------ #
-    # Low-level DPS write
-    # ------------------------------------------------------------------ #
-
     def _set_dps(self, index: str, value: Any) -> bool:
-        """Send a DPS value to the hub, reconnecting once if session has expired (914)."""
-        with self._device_lock:
-            if not self._device:
-                logger.error("Not connected")
-                return False
-            try:
-                result = self._device.set_value(index, value)
-            except Exception as e:
-                logger.error(f"Failed to set DPS {index}: {e}")
-                return False
-
-        # 914 = session key expired — reconnect outside the lock (network call)
-        if isinstance(result, dict) and result.get("Err") == "914":
-            logger.warning("Session expired (914) — reconnecting and retrying...")
-            if not self.connect():
-                logger.error(f"Reconnection failed, could not set DPS {index}")
-                return False
-            with self._device_lock:
-                if not self._device:
-                    return False
-                try:
-                    result = self._device.set_value(index, value)
-                except Exception as e:
-                    logger.error(f"Failed to set DPS {index} after reconnect: {e}")
-                    return False
-
-        logger.info(f"Set DPS {index} = {value} -> {result}")
-        return True
+        """
+        Write one DPS value. If the session drops mid-write, waits for the
+        worker to reconnect and retries once.
+        """
+        for attempt in (1, 2):
+            cmd = self._call(lambda d: d.set_value(index, value), f"set DPS {index}",
+                             wait_for_connection=0 if attempt == 1 else 20)
+            if not cmd.error:
+                logger.info(f"Set DPS {index} = {value}")
+                with self._status_lock:
+                    self._last_status[index] = value
+                return True
+            logger.warning(f"Set DPS {index} = {value} failed (attempt {attempt}): {cmd.error}")
+        return False
 
     def set_dps_value(self, index: str, value: Any) -> bool:
         """Set an arbitrary DPS value (for testing/discovery)."""
         return self._set_dps(index, value)
 
     # ------------------------------------------------------------------ #
-    # Pi-owned siren control (DPS 104)
+    # Pi-owned siren control
     # ------------------------------------------------------------------ #
 
     def ensure_home_muted(self) -> bool:
-        """
-        Set hub to HOME + MUTE if not already in that state.
-
-        Called at startup and after reconnect. Only writes DPS 101/107 if the
-        hub has drifted (e.g. after a power cycle). If DPS 101 is written,
-        reconnects immediately — every DPS 101 write rotates the session key.
-        Returns True if already correct or successfully set.
-        """
+        """Set hub to HOME + MUTE if it has drifted (e.g. after a power cycle)."""
         status = self.status()
         if "error" in status:
             logger.warning(f"ensure_home_muted: status error — {status['error']}")
             return False
-        mode = status.get(DPS_ALARM_MODE)
-        volume = status.get(DPS_VOLUME)
-        mode_changed = False
-        if mode != AlarmMode.HOME.value:
-            self._set_dps(DPS_ALARM_MODE, AlarmMode.HOME.value)
-            mode_changed = True
-        if volume != VolumeLevel.MUTE.value:
-            self._set_dps(DPS_VOLUME, VolumeLevel.MUTE.value)
-        if mode_changed:
-            logger.info("Hub: set to HOME+MUTE — reconnecting to refresh session key")
-            self.disconnect()
-            time.sleep(2)
-            return self.connect()
-        if mode_changed or volume != VolumeLevel.MUTE.value:
-            logger.info("Hub: set to HOME+MUTE (one-time setup)")
-        else:
-            logger.info("Hub: already HOME+MUTE — no write needed")
-        return True
+        ok = True
+        if status.get(DPS_ALARM_MODE) != AlarmMode.HOME.value:
+            ok &= self._set_dps(DPS_ALARM_MODE, AlarmMode.HOME.value)
+        if status.get(DPS_VOLUME) != VolumeLevel.MUTE.value:
+            ok &= self._set_dps(DPS_VOLUME, VolumeLevel.MUTE.value)
+        logger.info("Hub: HOME+MUTE confirmed" if ok else "Hub: could not restore HOME+MUTE")
+        return ok
 
     def siren_on(self) -> None:
         """Fire the siren directly via DPS 104."""
@@ -271,52 +473,65 @@ class AGSHomeHub:
 
     def silence_siren(self) -> None:
         """
-        Force-stop the hub siren by briefly switching to DISARMED then back to HOME.
+        Force-stop a triggered hub siren: DISARMED then back to HOME, then MUTE.
 
-        When the hub is in a triggered state (DPS 103=True), it ignores DPS 104
-        and DPS 107 writes. The only reliable way to silence it is to write DPS 101
-        to DISARMED ("2"), which immediately stops the siren, then restore HOME ("3").
-
-        WARNING: writing DPS 101 causes the Tuya hub to rotate its local session key.
-        We immediately reconnect afterwards to re-establish the session with the new key.
-        Volume is also restored to MUTE after silencing.
+        While triggered (DPS 103=True) the hub ignores DPS 104/107 writes; a
+        DPS 101 DISARMED write is the only reliable way to stop it.
         """
-        logger.info("Silence siren: DISARM hub to stop triggered siren...")
+        logger.info("Silence siren: DISARM → HOME → MUTE")
         self._set_dps(DPS_ALARM_MODE, AlarmMode.DISARMED.value)
         time.sleep(0.5)
         self._set_dps(DPS_ALARM_MODE, AlarmMode.HOME.value)
-        time.sleep(1.0)
-        # Key has rotated — reconnect immediately to re-establish session
-        logger.info("Silence siren: reconnecting to refresh session key...")
-        self.disconnect()
-        time.sleep(2.0)
-        if self.connect():
-            self._set_dps(DPS_VOLUME, VolumeLevel.MUTE.value)
-            logger.info("Silence siren: hub restored to HOME+MUTE, session refreshed")
-        else:
-            logger.warning("Silence siren: reconnect failed — hub may need manual restart")
+        self._set_dps(DPS_VOLUME, VolumeLevel.MUTE.value)
 
     def set_night_light(self, on: bool) -> bool:
         """Turn the night light on or off (DPS 104)."""
         return self._set_dps(DPS_SIREN, on)
 
     # ------------------------------------------------------------------ #
-    # Monitor mode
+    # Push events / monitor mode
     # ------------------------------------------------------------------ #
+
+    def _handle_push(self, msg: dict):
+        """Turn an unsolicited hub message into monitor events (worker thread)."""
+        dps = msg.get("dps")
+        if not dps and isinstance(msg.get("data"), dict):
+            dps = msg["data"].get("dps")
+        if not dps:
+            return
+        logger.debug(f"Push DPS: {dps}")
+        with self._status_lock:
+            self._last_status.update(dps)
+
+        events = []
+        if DPS_SENSOR_EVENT in dps:
+            name = decode_utf16_base64(dps[DPS_SENSOR_EVENT])
+            events.append({"type": "sensor", "message": name, "dps": dps})
+            logger.info(f"Push: sensor event — {name}")
+        if DPS_NOTIFICATION in dps:
+            events.append({"type": "notification",
+                           "message": decode_utf16_base64(dps[DPS_NOTIFICATION]), "dps": dps})
+        if DPS_ALARM_TRIGGERED in dps:
+            events.append({"type": "triggered", "message": str(dps[DPS_ALARM_TRIGGERED]), "dps": dps})
+            logger.info(f"Push: DPS 103 triggered = {dps[DPS_ALARM_TRIGGERED]}")
+        if DPS_ALARM_MODE in dps:
+            events.append({"type": "mode", "message": dps[DPS_ALARM_MODE], "dps": dps})
+            logger.info(f"Push: mode change — {dps[DPS_ALARM_MODE]}")
+        if DPS_SIREN in dps:
+            events.append({"type": "siren", "message": str(dps[DPS_SIREN]), "dps": dps})
+
+        with self._events_lock:
+            self._events.extend(events)
 
     @property
     def monitor_active(self) -> bool:
         return self._monitor_active
 
     def add_monitor_listener(self, callback: Callable[[str, str], None]):
-        """
-        Register a callback for monitor events.
-        Callback signature: callback(event_type, message)
-        """
+        """Register callback(event_type, message) for monitor start/stop."""
         self._monitor_listeners.append(callback)
 
     def _notify_monitor(self, event_type: str, message: str):
-        """Notify all monitor listeners."""
         for listener in self._monitor_listeners:
             try:
                 listener(event_type, message)
@@ -325,18 +540,12 @@ class AGSHomeHub:
 
     def start_monitor(self, mode: str):
         """
-        Enter monitor mode for the given mode string.
-
-        mode must be one of: "night", "silent_night", "dog_door", "away"
-
-        The hub is already in HOME+MUTE (set at startup). This method only
-        records the current Pi mode so listeners can see it — it does not
-        arm/disarm the hub.
+        Record the Pi's current monitor mode ("night", "silent_night",
+        "dog_door", "away"). Does not arm/disarm the hub. Discards push
+        events queued while disarmed so stale triggers are not replayed.
         """
-        if self._monitor_active:
-            logger.warning("Monitor already active — stopping first")
-            self.stop_monitor()
-
+        with self._events_lock:
+            self._events.clear()
         self._monitor_active = True
         self._monitor_mode = mode
         logger.info(f"Monitor started (mode: {mode})")
@@ -351,63 +560,13 @@ class AGSHomeHub:
 
     def monitor_check_async(self) -> list[dict]:
         """
-        Receive one async push packet from the hub (non-blocking, 0.1s timeout).
-
-        Returns a list of event dicts: [{"type": str, "message": str, "dps": dict}]
-
-        Event types:
-            "sensor"       — DPS 116: sensor name
-            "triggered"    — DPS 103: alarm triggered bool
-            "mode"         — DPS 101: hub mode changed (remote control actions)
-            "siren"        — DPS 104: siren/night light state
-            "notification" — DPS 121: hub notification string
+        Return push events received since the last call (never blocks, never
+        touches the socket). Event dicts: {"type", "message", "dps"} with type
+        one of sensor, triggered, mode, siren, notification.
         """
-        events = []
-        if not self._device:
-            return events
-
-        try:
-            with self._device_lock:
-                self._device.set_socketTimeout(0.1)
-                data = self._device.receive()
-
-            if not data or not isinstance(data, dict):
-                return events
-
-            dps = data.get("dps", {})
-            if not dps and "data" in data:
-                dps = data["data"].get("dps", {})
-            if not dps:
-                return events
-
-            logger.debug(f"Async DPS received: {dps}")
-
-            if DPS_SENSOR_EVENT in dps:
-                sensor_name = decode_utf16_base64(dps[DPS_SENSOR_EVENT])
-                events.append({"type": "sensor", "message": sensor_name, "dps": dps})
-                logger.info(f"Monitor: sensor event — {sensor_name}")
-
-            if DPS_NOTIFICATION in dps:
-                notification = decode_utf16_base64(dps[DPS_NOTIFICATION])
-                events.append({"type": "notification", "message": notification, "dps": dps})
-
-            if DPS_ALARM_TRIGGERED in dps:
-                triggered = dps[DPS_ALARM_TRIGGERED]
-                events.append({"type": "triggered", "message": str(triggered), "dps": dps})
-                logger.info(f"Monitor: DPS 103 triggered = {triggered}")
-
-            if DPS_ALARM_MODE in dps:
-                events.append({"type": "mode", "message": dps[DPS_ALARM_MODE], "dps": dps})
-                logger.info(f"Monitor: mode change — {dps[DPS_ALARM_MODE]}")
-
-            if DPS_SIREN in dps:
-                events.append({"type": "siren", "message": str(dps[DPS_SIREN]), "dps": dps})
-
-            self._last_status.update(dps)
-
-        except Exception:
-            pass
-
+        with self._events_lock:
+            events = list(self._events)
+            self._events.clear()
         return events
 
     # ------------------------------------------------------------------ #
